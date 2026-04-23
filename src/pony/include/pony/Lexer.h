@@ -106,19 +106,15 @@ class Lexer {
     // ======== Part 1 modified begin ========
     if (curLineBuffer.empty()) {
       curLineBuffer = readNextLine();
-
-      if (curLineBuffer.empty())
-        return EOF;
-
+      if (curLineBuffer.empty()) return EOF;
       ++curLineNum;
       curCol = 0;
     }
 
-    char nextChar = curLineBuffer.front();
+    char next = curLineBuffer.front();
     curLineBuffer = curLineBuffer.drop_front();
     ++curCol;
-
-    return nextChar;
+    return next;
     // ======== Part 1 modified end ========
   }
 
@@ -155,8 +151,13 @@ class Lexer {
          isalpha(static_cast<unsigned char>(lastChar))) ||
         lastChar == '_') {
       identifierStr.clear();
-
+      bool previousIsDigit = false;
+      bool hasContinuousDigits = false;
       do {
+        bool currentIsDigit =
+            isdigit(static_cast<unsigned char>(lastChar)) != 0;
+        if (previousIsDigit && currentIsDigit) hasContinuousDigits = true;
+        previousIsDigit = currentIsDigit;
         identifierStr += static_cast<char>(lastChar);
         lastChar = Token(getNextChar());
       } while ((lastChar != tok_eof &&
@@ -171,6 +172,12 @@ class Lexer {
       if (lowerStr == "def") return tok_def;
       if (lowerStr == "var") return tok_var;
 
+      if (hasContinuousDigits) {
+        llvm::errs() << "ERROR: Continuous digits in identifier. "
+                     << "(token=\"" << identifierStr << "\", line "
+                     << lastLocation.line << ", col " << lastLocation.col
+                     << ")\n";
+      }
       return tok_identifier;
     }
     // ======== Part 1 modified end ========
@@ -186,7 +193,7 @@ class Lexer {
 
       if (lastChar == '.') {
         valid = false;
-        numStr += static_cast<char>(lastChar);
+        numStr += '.';
         lastChar = Token(getNextChar());
       } else {
         while (lastChar != tok_eof &&
@@ -194,49 +201,60 @@ class Lexer {
           numStr += static_cast<char>(lastChar);
           lastChar = Token(getNextChar());
         }
+      }
 
-        if (lastChar == '.') {
-          numStr += '.';
-          lastChar = Token(getNextChar());
-
-          if (lastChar == tok_eof ||
-              !isdigit(static_cast<unsigned char>(lastChar))) {
-            valid = false;
-          } else {
-            while (lastChar != tok_eof &&
-                   isdigit(static_cast<unsigned char>(lastChar))) {
-              numStr += static_cast<char>(lastChar);
-              lastChar = Token(getNextChar());
-            }
-          }
-        }
-
-        if (lastChar == '.') {
+      if (lastChar == '.') {
+        numStr += '.';
+        lastChar = Token(getNextChar());
+        if (lastChar == tok_eof ||
+            !isdigit(static_cast<unsigned char>(lastChar))) {
           valid = false;
-          while (lastChar == '.' ||
-                 (lastChar != tok_eof &&
-                  isdigit(static_cast<unsigned char>(lastChar)))) {
+        } else {
+          while (lastChar != tok_eof &&
+                 isdigit(static_cast<unsigned char>(lastChar))) {
             numStr += static_cast<char>(lastChar);
             lastChar = Token(getNextChar());
           }
         }
       }
 
-      if (lastChar == 'e' || lastChar == 'E') {
+      if (lastChar == 'e') {
+        numStr += 'e';
+        lastChar = Token(getNextChar());
+        if (lastChar == tok_eof || lastChar < '1' || lastChar > '9') {
+          valid = false;
+        } else {
+          do {
+            numStr += static_cast<char>(lastChar);
+            lastChar = Token(getNextChar());
+          } while (lastChar != tok_eof &&
+                   isdigit(static_cast<unsigned char>(lastChar)));
+        }
+      } else if (lastChar == 'E') {
         valid = false;
-        do {
+        numStr += 'E';
+        lastChar = Token(getNextChar());
+      }
+
+      if (lastChar == '.' ||
+          (lastChar != tok_eof &&
+           (isalpha(static_cast<unsigned char>(lastChar)) ||
+            isdigit(static_cast<unsigned char>(lastChar))))) {
+        valid = false;
+        while (lastChar == '.' ||
+               (lastChar != tok_eof &&
+                isalnum(static_cast<unsigned char>(lastChar)))) {
           numStr += static_cast<char>(lastChar);
           lastChar = Token(getNextChar());
-        } while ((lastChar != tok_eof &&
-                  isalnum(static_cast<unsigned char>(lastChar))) ||
-                 lastChar == '.');
+        }
       }
 
       if (!valid) {
-        llvm::errs() << "Lexical error: invalid number \"" << numStr
-                     << "\" at line " << lastLocation.line
-                     << ", col " << lastLocation.col << "\n";
-        return tok_eof;
+        llvm::errs() << "ERROR: Invalid number format. "
+                     << "(token=\"" << numStr << "\", line "
+                     << lastLocation.line << ", col " << lastLocation.col
+                     << ")\n";
+        return getTok();
       }
 
       numVal = strtod(numStr.c_str(), nullptr);

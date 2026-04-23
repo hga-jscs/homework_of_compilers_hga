@@ -197,43 +197,54 @@ int dumpToken() {
    *  Write your code here.
    *
    */
-    while (true) {
-      Token tok = lexer.getCurToken();
+  std::vector<std::string> tokenStream;
+  while (true) {
+    Token tok = lexer.getCurToken();
 
-      if (tok == tok_eof) {
-        llvm::outs() << "EOF\n";
+    if (tok == tok_eof) {
+      tokenStream.emplace_back("EOF");
+      break;
+    }
+
+    switch (tok) {
+      case tok_return:
+        tokenStream.emplace_back("return");
+        break;
+      case tok_def:
+        tokenStream.emplace_back("def");
+        break;
+      case tok_var:
+        tokenStream.emplace_back("var");
+        break;
+      case tok_identifier:
+        tokenStream.emplace_back(lexer.getId().str());
+        break;
+      case tok_number: {
+        double val = lexer.getValue();
+        long long ival = static_cast<long long>(val);
+        if (val == static_cast<double>(ival))
+          tokenStream.emplace_back(std::to_string(ival));
+        else {
+          std::string numberStr;
+          llvm::raw_string_ostream os(numberStr);
+          os << val;
+          tokenStream.emplace_back(os.str());
+        }
         break;
       }
-
-      switch (tok) {
-        case tok_return:
-          llvm::outs() << "return ";
-          break;
-        case tok_def:
-          llvm::outs() << "def ";
-          break;
-        case tok_var:
-          llvm::outs() << "var ";
-          break;
-        case tok_identifier:
-          llvm::outs() << lexer.getId() << " ";
-          break;
-        case tok_number: {
-          double val = lexer.getValue();
-          long long ival = static_cast<long long>(val);
-          if (val == static_cast<double>(ival))
-            llvm::outs() << ival << " ";
-          else
-            llvm::outs() << val << " ";
-          break;
-        }
-        default:
-          llvm::outs() << static_cast<char>(tok) << " ";
-          break;
-      }
-
-      lexer.getNextToken();
+      default:
+        tokenStream.emplace_back(std::string(1, static_cast<char>(tok)));
+        break;
     }
+
+    lexer.getNextToken();
+  }
+
+  for (size_t i = 0; i < tokenStream.size(); ++i) {
+    llvm::outs() << tokenStream[i];
+    if (i + 1 != tokenStream.size()) llvm::outs() << " ";
+  }
+  llvm::outs() << "\n";
   return 0;
 }
 
