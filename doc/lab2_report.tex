@@ -1,0 +1,279 @@
+% !TeX program = xelatex
+\documentclass[UTF8,a4paper,12pt,fontset=none]{ctexart}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{hyperref}
+
+\setCJKmainfont{Noto Serif CJK SC}
+\setCJKsansfont{Noto Sans CJK SC}
+\setCJKmonofont{Noto Sans Mono CJK SC}
+\xeCJKsetup{CJKecglue=\hskip 0.08em plus 0.02em}
+
+\title{CS2301 编译原理 Lab2 实验报告：语法分析}
+\author{何高昂}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\section{实验目标}
+
+本实验的目标是在已有词法分析器的基础上，实现 Pony 语言的语法分析功能。语法分析器需要从词法单元序列构建抽象语法树（AST），并支持变量声明、函数调用、内置 \verb|print| 调用、张量二元表达式以及矩阵乘法运算符 \verb|@|。实验最终通过 \verb|-emit=ast| 检查 AST 结构，通过 \verb|-emit=jit| 检查矩阵表达式的执行结果。
+
+\section{实现思路与方法}
+
+\subsection{整体解析流程}
+
+本实验中的语法分析器采用递归下降方式实现。词法分析器每次提供当前 token，Parser 根据当前 token 类型选择对应的解析函数，并在成功匹配语法结构后调用 \verb|lexer.consume(...)| 或 \verb|lexer.getNextToken()| 推进输入流。
+
+模块级入口是 \verb|parseModule()|，它循环调用 \verb|parseDefinition()| 解析函数定义。函数体由 \verb|parseBlock()| 处理，块内语句根据当前 token 分成三类：变量声明、\verb|return| 语句和普通表达式。Lab2 的主要工作集中在变量声明与表达式解析，因此实现时重点保证每个子解析函数在返回前都把 token 推进到下一个语法结构的起点，避免后续解析函数看到错误 token。
+
+\subsection{变量声明解析}
+
+变量声明由 \verb|parseDeclaration()| 处理。当前实验要求支持以下三种形式：
+
+\begin{verbatim}
+var a = [[1, 2, 3], [4, 5, 6]];
+var a<2,3> = [1, 2, 3, 4, 5, 6];
+var <2,3> a = [1, 2, 3, 4, 5, 6];
+\end{verbatim}
+
+实现时将声明语句视为一个固定状态序列：
+
+\begin{verbatim}
+var -> optional prefix type -> identifier -> optional suffix type -> '=' -> expr
+\end{verbatim}
+
+第一步检查当前 token 是否为 \verb|tok_var|，若不是则调用 \verb|parseError| 报告错误；第二步处理新增的前置类型声明形式，即如果 \verb|var| 后直接出现 \verb|<|，就调用已有的 \verb|parseType()| 解析 shape；第三步检查变量名必须是 \verb|tok_identifier|，并保存变量名；第四步处理原有的后置类型声明形式 \verb|a<2,3>|。如果前面已经解析过前置类型，而变量名后又出现 \verb|<...>|，则说明同一个声明写了两次 shape，需要报告语法错误。
+
+关键代码如下：
+
+\begin{verbatim}
+if (lexer.getCurToken() != tok_var)
+  return parseError<VarDeclExprAST>("var", "to begin declaration");
+lexer.consume(tok_var);
+
+std::unique_ptr<VarType> type;
+if (lexer.getCurToken() == '<') {
+  type = parseType();
+  if (!type) return nullptr;
+}
+
+if (lexer.getCurToken() != tok_identifier)
+  return parseError<VarDeclExprAST>("identifier",
+                                    "as variable name in declaration");
+id = lexer.getId().str();
+lexer.consume(tok_identifier);
+
+if (lexer.getCurToken() == '<') {
+  if (type)
+    return parseError<VarDeclExprAST>(
+        "=", "after variable name; type was already specified");
+  type = parseType();
+  if (!type) return nullptr;
+}
+\end{verbatim}
+
+\verb|parseType()| 本身已经能解析 \verb|<2,3>| 这类类型表达式，并将维度写入 \verb|VarType::shape|。因此新增前置声明形式时，不需要再写一套 shape 解析逻辑，只需要在变量名之前复用 \verb|parseType()|。这样可以让前置类型和后置类型两种写法最终生成相同的 AST 形状信息。
+
+\subsection{标识符与函数调用解析}
+
+\verb|parseIdentifierExpr()| 用于解析两类语法：普通变量引用和函数调用。二者都以 \verb|tok_identifier| 开头，因此需要先读取标识符名字，再根据下一个 token 判断具体形式。
+
+如果标识符后不是 \verb|(|，则说明当前表达式只是变量引用，直接构造 \verb|VariableExprAST|。如果后面是 \verb|(|，则进入参数列表解析。参数列表可以为空，也可以包含多个表达式；多个参数之间使用逗号分隔。每个参数本身调用 \verb|parseExpression()| 解析，因此参数也可以是变量、函数调用、字面量或二元表达式。
+
+解析参数列表时需要注意两个边界情况：第一，遇到 \verb|)| 时参数列表结束；第二，遇到逗号后必须继续出现一个合法表达式，不能出现类似 \verb|foo(a,)| 的形式。实现中对缺失逗号和逗号后缺失表达式都给出错误信息。
+
+\begin{verbatim}
+auto loc = lexer.getLastLocation();
+std::string id(lexer.getId());
+lexer.consume(tok_identifier);
+
+if (lexer.getCurToken() != '(')
+  return std::make_unique<VariableExprAST>(std::move(loc), id);
+
+lexer.consume(Token('('));
+std::vector<std::unique_ptr<ExprAST>> args;
+if (lexer.getCurToken() != ')') {
+  while (true) {
+    auto arg = parseExpression();
+    if (!arg) return nullptr;
+    args.push_back(std::move(arg));
+
+    if (lexer.getCurToken() == ')') break;
+    if (lexer.getCurToken() != ',')
+      return parseError<ExprAST>("',' or ')'", "in argument list");
+    lexer.consume(Token(','));
+
+    if (lexer.getCurToken() == ')')
+      return parseError<ExprAST>("expression", "after ',' in argument list");
+  }
+}
+lexer.consume(Token(')'));
+\end{verbatim}
+
+内置函数 \verb|print| 在 AST 中不是普通 \verb|CallExprAST|，而是单独的 \verb|PrintExprAST|。因此在函数调用解析完成后，需要判断函数名是否为 \verb|print|。如果是 \verb|print|，还要检查参数个数必须恰好为 1；否则返回错误。普通函数调用则统一生成 \verb|CallExprAST|。
+
+\begin{verbatim}
+if (id == "print") {
+  if (args.size() != 1)
+    return parseError<ExprAST>("one argument", "in print call");
+  return std::make_unique<PrintExprAST>(std::move(loc), std::move(args[0]));
+}
+
+return std::make_unique<CallExprAST>(std::move(loc), id, std::move(args));
+\end{verbatim}
+
+\subsection{二元表达式与优先级}
+
+二元表达式由 \verb|parseBinOpRHS()| 采用优先级递归下降方法解析。整体思路是先由 \verb|parseExpression()| 解析左侧 primary 表达式，然后把剩余的二元运算部分交给 \verb|parseBinOpRHS()|。该函数不断检查当前 token 是否为二元运算符，并根据优先级决定是否继续合并右侧表达式。
+
+在本实验中，\verb|+| 和 \verb|-| 的优先级设为 20，\verb|*| 的优先级设为 40。矩阵乘法 \verb|@| 应与逐元素乘法 \verb|*| 同级，因此也设为 40。
+
+\begin{verbatim}
+case '-':
+  return 20;
+case '+':
+  return 20;
+case '*':
+  return 40;
+case '@':
+  return 40;
+\end{verbatim}
+
+核心递归逻辑如下：如果当前运算符优先级低于调用方要求的最低优先级，则停止并返回当前左侧表达式；否则读取当前运算符和右侧 primary。如果右侧后面还有更高优先级的运算符，则递归解析右侧，使高优先级表达式先结合。最后构造 \verb|BinaryExprAST|，并将其作为新的左侧表达式继续循环。
+
+\begin{verbatim}
+while (true) {
+  int tokPrec = getTokPrecedence();
+  if (tokPrec < exprPrec) return lhs;
+
+  char binOp = static_cast<char>(lexer.getCurToken());
+  auto binLoc = lexer.getLastLocation();
+  lexer.getNextToken();  // eat binop
+
+  auto rhs = parsePrimary();
+  if (!rhs) return nullptr;
+
+  int nextPrec = getTokPrecedence();
+  if (tokPrec < nextPrec) {
+    rhs = parseBinOpRHS(tokPrec + 1, std::move(rhs));
+    if (!rhs) return nullptr;
+  }
+
+  lhs = std::make_unique<BinaryExprAST>(std::move(binLoc), binOp,
+                                        std::move(lhs), std::move(rhs));
+}
+\end{verbatim}
+
+该实现可以正确处理 \verb|a+b*c|、\verb|(a+c)*(b+d)| 以及 \verb|a @ b| 等表达式。对于 \verb|(a+c)*(b+d)|，括号中的表达式会先由 \verb|parseParenExpr()| 解析为 primary，之后再作为乘法左右子树；对于 \verb|a @ b|，\verb|@| 会被当作优先级为 40 的二元运算符，并生成 \verb|BinaryExprAST|。
+
+\section{实验结果与分析}
+
+实验在 Docker 容器 \verb|jason0048/pony_compiler:2024| 中完成编译与测试，仓库挂载路径为：
+
+\begin{verbatim}
+D:/homework_of_compilers_hga:/home/workspace/pony_compiler
+\end{verbatim}
+
+编译命令如下：
+
+\begin{verbatim}
+cd /home/workspace/pony_compiler/src
+rm -rf build
+mkdir build
+cd build
+cmake .. -B .
+cmake --build . --target Pony
+\end{verbatim}
+
+编译完成后，执行以下测试：
+
+\begin{verbatim}
+./bin/pony ../../test/test_8.pony  -emit=ast
+./bin/pony ../../test/test_9.pony  -emit=ast
+./bin/pony ../../test/test_10.pony -emit=ast
+./bin/pony ../../test/test_11.pony -emit=ast
+./bin/pony ../../test/test_12.pony -emit=ast
+./bin/pony ../../test/test_11.pony -emit=jit
+\end{verbatim}
+
+\subsection{AST 测试结果}
+
+\verb|test_8| 中包含普通张量字面量初始化和前置类型声明。输出中可以看到：
+
+\begin{verbatim}
+VarDecl a<>
+VarDecl b<2, 3>
+Print [
+  var: a
+]
+Print [
+  var: b
+]
+\end{verbatim}
+
+这说明无显式类型的声明能够由初始化表达式推断形状，而 \verb|var <2,3> b| 被正确解析为带 shape 信息的变量声明。
+
+\verb|test_9| 是非法语法样例：
+
+\begin{verbatim}
+var [2, 3] b = [1, 2, 3, 4, 5, 6];
+\end{verbatim}
+
+运行结果为：
+
+\begin{verbatim}
+Parse error (5, 7): expected 'identifier' as variable name in declaration
+but has Token 91 '['
+Parse error (5, 7): expected 'nothing' at end of module but has Token 91 '['
+\end{verbatim}
+
+该结果符合预期，因为实验要求支持的是 \verb|var <2,3> b|，而不是 \verb|var [2,3] b|。错误信息指出在 \verb|var| 后解析到 \verb|[| 时，语法分析器仍期待变量名或合法的 \verb|<...>| 类型声明。
+
+\verb|test_10| 用于检查矩阵乘法运算符 \verb|@|。输出中出现：
+
+\begin{verbatim}
+BinOp: @
+  var: a
+  var: b
+\end{verbatim}
+
+说明 \verb|@| 已经被识别为二元运算符，并成功进入 AST。该结果也说明 \verb|getTokPrecedence()| 中对 \verb|@| 的优先级设置生效。
+
+\verb|test_11| 检查普通二元表达式优先级。表达式 \verb|(a+c)*(b+d)| 的 AST 中，乘法节点位于顶层，两个加法表达式分别作为左右子树，说明括号和运算符优先级处理正确。
+
+\verb|test_12| 检查函数定义、函数调用与内置 \verb|transpose| 调用。输出中可以看到 \verb|Call 'multiply_transpose'| 和 \verb|Call 'transpose'| 节点，说明普通函数调用和内置函数调用均能被解析。
+
+\subsection{JIT 运行结果}
+
+对 \verb|test_11| 执行：
+
+\begin{verbatim}
+./bin/pony ../../test/test_11.pony -emit=jit
+\end{verbatim}
+
+输出为：
+
+\begin{verbatim}
+4.000000 16.000000 36.000000
+64.000000 100.000000 144.000000
+\end{verbatim}
+
+该程序计算 \verb|(a+c)*(b+d)|。由于 \verb|a|、\verb|b|、\verb|c|、\verb|d| 的元素相同，表达式等价于 \verb|(2a)*(2a)|，即逐元素得到 \verb|4 * a^2|。输出结果与预期一致，说明语法分析生成的 AST 能够正确进入后续 MLIR 生成和 JIT 执行流程。
+
+\section{实验过程中遇到的问题与解决}
+
+首先，测试时需要确认 Docker 容器挂载的是当前仓库目录。本次最终使用的挂载路径是 \verb|D:/homework_of_compilers_hga|。如果容器仍挂载旧目录，则容器内看到的源码和测试文件可能不是当前修改后的版本，导致测试结果与本地文件不一致。
+
+其次，在 clean build 时，\verb|Lexer.h| 中曾出现如下编译错误：
+
+\begin{verbatim}
+error: redeclaration of 'char nextChar'
+\end{verbatim}
+
+定位到 \verb|getNextChar()| 后发现，函数内在 \verb|return static_cast<unsigned char>(nextChar);| 之后还保留了一段重复的不可达代码，并再次声明 \verb|char nextChar|。虽然这段代码不会在运行时执行，但 C++ 编译器仍会检查不可达代码中的声明，因此导致重新编译失败。解决方法是删除 \verb|return| 后面的重复代码。该修改不改变词法分析器实际运行逻辑，只消除了重复声明造成的编译错误。
+
+最后，变量声明语法需要严格以上游 lab2 测试为准。\verb|var <2,3> b| 是本实验新增的合法写法，而 \verb|var [2,3] b| 是非法样例。实现时没有把 \verb|[2][3]| 或 \verb|[2,3]| 作为 lab2 的合法类型声明，以避免与测试要求不一致。
+
+\end{document}

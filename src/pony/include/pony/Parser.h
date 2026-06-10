@@ -170,7 +170,7 @@ class Parser {
   //    (1) var a = [[1, 2, 3], [4, 5, 6]];
   //    (2) var a<2,3> = [1, 2, 3, 4, 5, 6];
   // You need to support the third method:
-  //    (3) var a[2][3] = [1, 2, 3, 4, 5, 6]
+  //    (3) var <2,3> a = [1, 2, 3, 4, 5, 6];
   // Some functions may be useful:  getLastLocation(); getNextToken();
   std::unique_ptr<VarDeclExprAST> parseDeclaration() {
     auto loc = lexer.getLastLocation();
@@ -183,24 +183,33 @@ class Parser {
 
     // TODO: check to see if this is a 'var' declaration
     //       If not, report the error with 'parseError', otherwise eat 'var'
-    /*
-     *
-     *  Write your code here.
-     *
-     */
+    if (lexer.getCurToken() != tok_var)
+      return parseError<VarDeclExprAST>("var", "to begin declaration");
+    lexer.consume(tok_var);
+
+    // TODO: modify code to support definition type (3)
+    // For definition type (3), you need to handle the tensor shape before checking the identifier.
+    std::unique_ptr<VarType> type;  // Type is optional, it can be inferred
+    if (lexer.getCurToken() == '<') {
+      type = parseType();
+      if (!type) return nullptr;
+    }
 
     // TODO: check to see if this is a variable name(identifier)
     //       If not, report the error with 'parseError', otherwise eat the
     //       variable name
-    /*
-     *
-     *  Write your code here.
-     *
-     */
+    if (lexer.getCurToken() != tok_identifier)
+      return parseError<VarDeclExprAST>("identifier",
+                                        "as variable name in declaration");
+    id = lexer.getId().str();
+    lexer.consume(tok_identifier);
 
-    // TODO: modify code to support definition type (3)
-    std::unique_ptr<VarType> type;  // Type is optional, it can be inferred
+    // TODO: modify code to support definition type (1)(2)
+    // When definition type (3) is checked, the variable type cannot be type (1) or (2).
     if (lexer.getCurToken() == '<') {
+      if (type)
+        return parseError<VarDeclExprAST>(
+            "=", "after variable name; type was already specified");
       type = parseType();
       if (!type) return nullptr;
     }
@@ -212,10 +221,6 @@ class Parser {
                                             std::move(*type), std::move(expr));
   }
 
-  // TODO: modify code to support definition type (3)
-  //       Your parser is required to parse type like [2][3]
-  //       Store shape info in the variable "type" like example code
-  //       Error report should be clear for each definition type
   std::unique_ptr<VarType> parseType() {
     if (lexer.getCurToken() != '<')
       return parseError<VarType>("<", "to begin type");
@@ -305,11 +310,39 @@ class Parser {
   //        5.
   //        如果是print，要确保其内部只有一个参数，如果有多个参数，要输出错误信息。最终返回相应AST时，可以使用std::make_unique<PrintExprAST>(...)。
   std::unique_ptr<ExprAST> parseIdentifierExpr() {
-    /*
-     *
-     *  Write your code here.
-     *
-     */
+    auto loc = lexer.getLastLocation();
+    std::string id(lexer.getId());
+    lexer.consume(tok_identifier);
+
+    if (lexer.getCurToken() != '(')
+      return std::make_unique<VariableExprAST>(std::move(loc), id);
+
+    lexer.consume(Token('('));
+    std::vector<std::unique_ptr<ExprAST>> args;
+    if (lexer.getCurToken() != ')') {
+      while (true) {
+        auto arg = parseExpression();
+        if (!arg) return nullptr;
+        args.push_back(std::move(arg));
+
+        if (lexer.getCurToken() == ')') break;
+        if (lexer.getCurToken() != ',')
+          return parseError<ExprAST>("',' or ')'", "in argument list");
+        lexer.consume(Token(','));
+
+        if (lexer.getCurToken() == ')')
+          return parseError<ExprAST>("expression", "after ',' in argument list");
+      }
+    }
+    lexer.consume(Token(')'));
+
+    if (id == "print") {
+      if (args.size() != 1)
+        return parseError<ExprAST>("one argument", "in print call");
+      return std::make_unique<PrintExprAST>(std::move(loc), std::move(args[0]));
+    }
+
+    return std::make_unique<CallExprAST>(std::move(loc), id, std::move(args));
   }
 
   /// Parse a literal number.
@@ -417,6 +450,8 @@ class Parser {
         return 20;
       case '*':
         return 40;
+      case '@':
+        return 40;
       default:
         return -1;
     }
@@ -438,11 +473,27 @@ class Parser {
   // TODO 2）: 增加矩阵乘法@的支持，其优先级与矩阵点乘*相同：
   std::unique_ptr<ExprAST> parseBinOpRHS(int exprPrec,
                                          std::unique_ptr<ExprAST> lhs) {
-    /*
-     *
-     *  Write your code here.
-     *
-     */
+    while (true) {
+      int tokPrec = getTokPrecedence();
+
+      if (tokPrec < exprPrec) return lhs;
+
+      char binOp = static_cast<char>(lexer.getCurToken());
+      auto binLoc = lexer.getLastLocation();
+      lexer.getNextToken();  // eat binop
+
+      auto rhs = parsePrimary();
+      if (!rhs) return nullptr;
+
+      int nextPrec = getTokPrecedence();
+      if (tokPrec < nextPrec) {
+        rhs = parseBinOpRHS(tokPrec + 1, std::move(rhs));
+        if (!rhs) return nullptr;
+      }
+
+      lhs = std::make_unique<BinaryExprAST>(std::move(binLoc), binOp,
+                                            std::move(lhs), std::move(rhs));
+    }
   }
 
   /// Helper function to signal errors while parsing, it takes an argument

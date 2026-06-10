@@ -1,5 +1,5 @@
 //===- Lexer.h - Lexer for the Pony language 
--------------------------------===//
+//-------------------------------===//
 
 #ifndef PONY_LEXER_H
 #define PONY_LEXER_H
