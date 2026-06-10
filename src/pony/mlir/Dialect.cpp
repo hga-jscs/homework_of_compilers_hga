@@ -364,6 +364,10 @@ void GemmOp::print(mlir::OpAsmPrinter &p) { printBinaryOp(p, *this); }
 
 // TODO: Implement the shape inference
 void GemmOp::inferShapes() {
+  auto lhsTy = getOperand(0).getType().cast<RankedTensorType>();
+  auto rhsTy = getOperand(1).getType().cast<RankedTensorType>();
+  SmallVector<int64_t, 2> dims({lhsTy.getShape()[0], rhsTy.getShape()[0]});
+  getResult().setType(RankedTensorType::get(dims, lhsTy.getElementType()));
 }
 
 //===----------------------------------------------------------------------===//

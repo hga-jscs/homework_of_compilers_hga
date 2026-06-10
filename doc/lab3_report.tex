@@ -1,0 +1,467 @@
+% !TeX program = xelatex
+\documentclass[UTF8,a4paper,12pt]{ctexart}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  keywordstyle=\color{blue!60!black},
+  commentstyle=\color{green!40!black},
+  stringstyle=\color{red!50!black}
+}
+
+\title{CS2301 编译原理 Lab3 实验报告：代码优化与生成}
+\author{何高昂 524031910105}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\section{实验目标}
+
+本实验对应编译原理大作业第三部分，主要完成两个任务。第一，实现 Pony dialect 中冗余
+\verb|transpose| 操作的优化，将形如 \verb|transpose(transpose(x))| 的表达式化简为
+\verb|x|。第二，实现矩阵转置乘法运算符 \verb|@| 的后端转换，其中语义为
+\[
+  A @ B = A B^T
+\]
+即结果矩阵第 \verb|(i,j)| 个元素等于 \verb|A| 的第 \verb|i| 行与 \verb|B| 的第
+\verb|j| 行的点积。
+
+具体需要补全的代码位置包括：
+
+\begin{itemize}
+  \item \verb|src/pony/mlir/PonyCombine.cpp|：实现冗余转置消除；
+  \item \verb|src/pony/mlir/Dialect.cpp|：实现 \verb|GemmOp::inferShapes()|；
+  \item \verb|src/pony/mlir/LowerToAffineLoops.cpp|：实现 \verb|pony.gemm| 到
+        MLIR 内置 dialect 的 lowering。
+\end{itemize}
+
+\section{实验环境}
+
+实验在课程提供的 Docker 环境中完成。Windows 主机上的仓库目录
+\verb|D:/homework_of_compilers_hga| 被挂载到容器内：
+
+\begin{lstlisting}[language=bash]
+/home/workspace/pony_compiler
+\end{lstlisting}
+
+使用的镜像为：
+
+\begin{lstlisting}
+jason0048/pony_compiler:2024
+\end{lstlisting}
+
+编译命令为：
+
+\begin{lstlisting}[language=bash]
+cd /home/workspace/pony_compiler/src/build
+cmake --build . --target Pony -j1
+\end{lstlisting}
+
+\section{代码优化实现}
+
+\subsection{冗余转置的识别}
+
+Pony 语言内置的 \verb|transpose| 会对二维张量进行转置。如果对同一个矩阵连续转置两次，
+结果会回到原矩阵。因此：
+
+\begin{lstlisting}
+transpose(transpose(x))
+\end{lstlisting}
+
+可以直接优化为：
+
+\begin{lstlisting}
+x
+\end{lstlisting}
+
+本实验在 \verb|PonyCombine.cpp| 中补全 \verb|SimplifyRedundantTranspose|。实现时先取
+当前 \verb|TransposeOp| 的输入，再检查该输入是否由另一个 \verb|TransposeOp| 定义。如果不是，
+说明当前操作不满足双重转置模式，返回 \verb|failure()|；如果是，则用内层转置的输入替换当前
+转置操作。
+
+\subsection{优化效果}
+
+对 \verb|test_13.pony| 执行：
+
+\begin{lstlisting}[language=bash]
+./bin/pony ../../test/test_13.pony -emit=mlir -opt
+\end{lstlisting}
+
+优化后的 MLIR 中，原来的双重转置调用被消除，三重转置被化简为一次转置。输出中可以看到：
+
+\begin{lstlisting}
+pony.print %0 : tensor<2x3xf64>
+%1 = pony.transpose(%0 : tensor<2x3xf64>) to tensor<3x2xf64>
+pony.print %1 : tensor<3x2xf64>
+\end{lstlisting}
+
+其中第一处 \verb|print| 直接输出原矩阵，对应双重转置被消除；第二处保留一次
+\verb|transpose|，对应三重转置化简后的结果。
+
+\section{矩阵转置乘法的形状推断}
+
+\verb|@| 在 MLIR 中被生成为 \verb|pony.gemm|。本实验中其语义为：
+
+\[
+  C = A @ B = A B^T
+\]
+
+若 \verb|A| 的形状为 \verb|m x k|，\verb|B| 的形状为 \verb|n x k|，则 \verb|B^T| 的形状为
+\verb|k x n|，最终结果 \verb|C| 的形状为 \verb|m x n|。
+
+因此 \verb|GemmOp::inferShapes()| 的实现逻辑为：读取左操作数的第一维作为结果行数，
+读取右操作数的第一维作为结果列数，并使用左操作数的元素类型构造新的 ranked tensor 类型。
+以 \verb|test_10.pony| 为例，两个输入矩阵均为 \verb|2x3|，因此 \verb|pony.gemm| 的结果类型
+被推断为：
+
+\begin{lstlisting}
+tensor<2x2xf64>
+\end{lstlisting}
+
+\section{矩阵转置乘法的 Lowering}
+
+\subsection{转换目标}
+
+\verb|pony.gemm| 需要被转换为 MLIR 内置 dialect，主要包括：
+
+\begin{itemize}
+  \item \verb|memref.alloc|：分配结果矩阵；
+  \item \verb|affine.for|：生成循环；
+  \item \verb|affine.load| 和 \verb|affine.store|：读取和写入矩阵元素；
+  \item \verb|arith.mulf| 和 \verb|arith.addf|：完成浮点乘法和加法。
+\end{itemize}
+
+\subsection{实现逻辑}
+
+对于结果矩阵 \verb|C|，每个元素的计算公式为：
+
+\[
+  C_{i,j} = \sum_k A_{i,k} \times B_{j,k}
+\]
+
+因此 lowering 分为两步：
+
+\begin{enumerate}
+  \item 先用二维 \verb|affine.for| 将结果矩阵初始化为 0；
+  \item 再用三重 \verb|affine.for| 完成累加，其中循环变量分别对应 \verb|i|、\verb|j|、\verb|k|。
+\end{enumerate}
+
+在内层循环中，分别读取 \verb|lhs[i,k]|、\verb|rhs[j,k]| 和当前结果 \verb|result[i,j]|，
+然后执行：
+
+\begin{lstlisting}[language=C++]
+result[i, j] = result[i, j] + lhs[i, k] * rhs[j, k];
+\end{lstlisting}
+
+这样正好对应 \verb|A B^T| 的矩阵乘法语义。
+
+\section{实验结果分析}
+
+\subsection{冗余转置优化验证}
+
+未开启优化时，\verb|test_13.pony| 会保留用户定义函数和嵌套 \verb|pony.transpose|：
+
+\begin{lstlisting}[language=bash]
+./bin/pony ../../test/test_13.pony -emit=mlir
+\end{lstlisting}
+
+输出中包含：
+
+\begin{lstlisting}
+%0 = pony.transpose(%arg0 : tensor<*xf64>) to tensor<*xf64>
+%1 = pony.transpose(%0 : tensor<*xf64>) to tensor<*xf64>
+\end{lstlisting}
+
+开启优化后：
+
+\begin{lstlisting}[language=bash]
+./bin/pony ../../test/test_13.pony -emit=mlir -opt
+\end{lstlisting}
+
+输出中双重 \verb|transpose| 已经被消除，三重 \verb|transpose| 被化简为一次转置。该结果说明
+\verb|SimplifyRedundantTranspose| 已被 canonicalizer 正确应用。
+
+\subsection{矩阵转置乘法执行验证}
+
+对 \verb|test_10.pony| 执行：
+
+\begin{lstlisting}[language=bash]
+./bin/pony ../../test/test_10.pony -emit=jit
+\end{lstlisting}
+
+输出为：
+
+\begin{lstlisting}
+14.000000 32.000000
+32.000000 77.000000
+\end{lstlisting}
+
+该测试中矩阵为：
+
+\[
+A = B =
+\begin{bmatrix}
+1 & 2 & 3 \\
+4 & 5 & 6
+\end{bmatrix}
+\]
+
+根据 \verb|A @ B = A B^T|：
+
+\[
+A B^T =
+\begin{bmatrix}
+1^2+2^2+3^2 & 1\cdot4+2\cdot5+3\cdot6 \\
+4\cdot1+5\cdot2+6\cdot3 & 4^2+5^2+6^2
+\end{bmatrix}
+=
+\begin{bmatrix}
+14 & 32 \\
+32 & 77
+\end{bmatrix}
+\]
+
+运行结果与手算结果一致，说明 \verb|pony.gemm| 的形状推断、affine lowering 和最终 JIT 执行
+均正确。
+
+\subsection{Affine MLIR 验证}
+
+执行：
+
+\begin{lstlisting}[language=bash]
+./bin/pony ../../test/test_10.pony -emit=mlir-affine
+\end{lstlisting}
+
+输出中可以看到结果矩阵被分配为：
+
+\begin{lstlisting}
+%0 = memref.alloc() : memref<2x2xf64>
+\end{lstlisting}
+
+随后先通过二维循环清零，再通过三重循环执行乘加。核心结构为：
+
+\begin{lstlisting}
+affine.for %arg0 = 0 to 2 {
+  affine.for %arg1 = 0 to 2 {
+    affine.for %arg2 = 0 to 3 {
+      %2 = affine.load %1[%arg0, %arg2] : memref<2x3xf64>
+      %3 = affine.load %1[%arg1, %arg2] : memref<2x3xf64>
+      %4 = arith.mulf %2, %3 : f64
+      %5 = affine.load %0[%arg0, %arg1] : memref<2x2xf64>
+      %6 = arith.addf %5, %4 : f64
+      affine.store %6, %0[%arg0, %arg1] : memref<2x2xf64>
+    }
+  }
+}
+\end{lstlisting}
+
+其中 \verb|%arg0| 对应结果行号 \verb|i|，\verb|%arg1| 对应结果列号 \verb|j|，
+\verb|%arg2| 对应累加维度 \verb|k|。右操作数使用 \verb|rhs[j,k]| 读取，因此实现的是
+\verb|A B^T| 而不是普通的 \verb|A B|。
+
+\section{总结}
+
+本实验完成了 Pony 编译器第三阶段的两个核心功能。代码优化部分通过 MLIR canonicalization
+框架识别并消除双重转置，减少了不必要的矩阵转置操作。代码生成部分完成了 \verb|pony.gemm|
+的形状推断和 affine lowering，使矩阵转置乘法 \verb|@| 可以被转换为 MLIR 内置 dialect，并最终
+通过 JIT 正确执行。
+
+实验结果表明，\verb|test_13| 中的冗余转置能够被正确优化，\verb|test_10| 中的矩阵转置乘法
+能够得到预期数值结果，说明本次 lab3 的功能实现完整且符合实验要求。
+
+\appendix
+
+\section{完整测试记录}
+
+以下为本次实验完成后在容器中执行的测试命令及输出。
+
+\begin{lstlisting}[language=bash]
+root@178b8faaf0a0:/home/workspace/pony_compiler/src/build# cmake --build . --target Pony -j1
+[ 20%] Built target PonyOpsIncGen
+[ 25%] Built target PonyCombineIncGen
+[ 55%] Built target PonyShapeInferenceInterfaceIncGen
+[100%] Built target pony
+[100%] Built target Pony
+root@178b8faaf0a0:/home/workspace/pony_compiler/src/build# ./bin/pony ../../test/test_13.pony -emit=mlir
+module {
+  pony.func private @transpose_transpose(%arg0: tensor<*xf64>) -> tensor<*xf64> {
+    %0 = pony.transpose(%arg0 : tensor<*xf64>) to tensor<*xf64>
+    %1 = pony.transpose(%0 : tensor<*xf64>) to tensor<*xf64>
+    pony.return %1 : tensor<*xf64>
+  }
+  pony.func private @transpose_transpose_transpose(%arg0: tensor<*xf64>) -> tensor<*xf64> {
+    %0 = pony.transpose(%arg0 : tensor<*xf64>) to tensor<*xf64>
+    %1 = pony.transpose(%0 : tensor<*xf64>) to tensor<*xf64>
+    %2 = pony.transpose(%1 : tensor<*xf64>) to tensor<*xf64>
+    pony.return %2 : tensor<*xf64>
+  }
+  pony.func @main() {
+    %0 = pony.constant dense<[[1.000000e+00, 2.000000e+00, 3.000000e+00], [4.000000e+00, 5.000000e+00, 6.000000e+00]]> : tensor<2x3xf64>
+    %1 = pony.reshape(%0 : tensor<2x3xf64>) to tensor<2x3xf64>
+    %2 = pony.generic_call @transpose_transpose(%1) : (tensor<2x3xf64>) -> tensor<*xf64>
+    pony.print %2 : tensor<*xf64>
+    %3 = pony.generic_call @transpose_transpose_transpose(%1) : (tensor<2x3xf64>) -> tensor<*xf64>
+    pony.print %3 : tensor<*xf64>
+    pony.return
+  }
+}
+root@178b8faaf0a0:/home/workspace/pony_compiler/src/build# ./bin/pony ../../test/test_13.pony -emit=mlir -opt
+module {
+  pony.func @main() {
+    %0 = pony.constant dense<[[1.000000e+00, 2.000000e+00, 3.000000e+00], [4.000000e+00, 5.000000e+00, 6.000000e+00]]> : tensor<2x3xf64>
+    pony.print %0 : tensor<2x3xf64>
+    %1 = pony.transpose(%0 : tensor<2x3xf64>) to tensor<3x2xf64>
+    pony.print %1 : tensor<3x2xf64>
+    pony.return
+  }
+}
+root@178b8faaf0a0:/home/workspace/pony_compiler/src/build# ./bin/pony ../../test/test_10.pony -emit=jit
+14.000000 32.000000
+32.000000 77.000000
+root@178b8faaf0a0:/home/workspace/pony_compiler/src/build# ./bin/pony ../../test/test_10.pony -emit=mlir-affine
+module {
+  func @main() {
+    %cst = arith.constant 0.000000e+00 : f64
+    %cst_0 = arith.constant 6.000000e+00 : f64
+    %cst_1 = arith.constant 5.000000e+00 : f64
+    %cst_2 = arith.constant 4.000000e+00 : f64
+    %cst_3 = arith.constant 3.000000e+00 : f64
+    %cst_4 = arith.constant 2.000000e+00 : f64
+    %cst_5 = arith.constant 1.000000e+00 : f64
+    %0 = memref.alloc() : memref<2x2xf64>
+    %1 = memref.alloc() : memref<2x3xf64>
+    affine.store %cst_5, %1[0, 0] : memref<2x3xf64>
+    affine.store %cst_4, %1[0, 1] : memref<2x3xf64>
+    affine.store %cst_3, %1[0, 2] : memref<2x3xf64>
+    affine.store %cst_2, %1[1, 0] : memref<2x3xf64>
+    affine.store %cst_1, %1[1, 1] : memref<2x3xf64>
+    affine.store %cst_0, %1[1, 2] : memref<2x3xf64>
+    affine.for %arg0 = 0 to 2 {
+      affine.for %arg1 = 0 to 2 {
+        affine.store %cst, %0[%arg0, %arg1] : memref<2x2xf64>
+      }
+    }
+    affine.for %arg0 = 0 to 2 {
+      affine.for %arg1 = 0 to 2 {
+        affine.for %arg2 = 0 to 3 {
+          %2 = affine.load %1[%arg0, %arg2] : memref<2x3xf64>
+          %3 = affine.load %1[%arg1, %arg2] : memref<2x3xf64>
+          %4 = arith.mulf %2, %3 : f64
+          %5 = affine.load %0[%arg0, %arg1] : memref<2x2xf64>
+          %6 = arith.addf %5, %4 : f64
+          affine.store %6, %0[%arg0, %arg1] : memref<2x2xf64>
+        }
+      }
+    }
+    pony.print %0 : memref<2x2xf64>
+    memref.dealloc %1 : memref<2x3xf64>
+    memref.dealloc %0 : memref<2x2xf64>
+    return
+  }
+}
+\end{lstlisting}
+
+\section{修改代码}
+
+\subsection{\texttt{PonyCombine.cpp}}
+
+\begin{lstlisting}[language=C++]
+mlir::LogicalResult
+matchAndRewrite(TransposeOp op,
+                mlir::PatternRewriter &rewriter) const override {
+  // TODO: Optimize the scenario: transpose(transpose(x)) -> x
+  // Step 1: Get the input of the current transpose.
+  // Hint: For op, there is a function: op.getOperand(), it returns the parameter of a TransposeOp and its type is mlir::Value.
+
+  mlir::Value input = op.getOperand();
+
+  // Step 2: Check whether the input is defined by another transpose. If not defined, return failure().
+  // Hint: For mlir::Value type, there is a function you may use:
+  //       template<typename OpTy> OpTy getDefiningOp () const
+  //       If this value is the result of an operation of type OpTy, return the operation that defines it
+
+  auto inputTranspose = input.getDefiningOp<TransposeOp>();
+  if (!inputTranspose) return failure();
+
+  // step 3: Otherwise, we have a redundant transpose. Use the rewriter to remove redundancy.
+  // Hint: For mlir::PatternRewriter, there is a function you may use to remove redundancy:
+  //       void replaceOp (mlir::Operation *op, mlir::ValueRange newValues)
+  //       The first argument will be replaced by the second argument.
+
+  rewriter.replaceOp(op, inputTranspose.getOperand());
+  return success();
+}
+\end{lstlisting}
+
+\subsection{\texttt{Dialect.cpp}}
+
+\begin{lstlisting}[language=C++]
+// TODO: Implement the shape inference
+void GemmOp::inferShapes() {
+  auto lhsTy = getOperand(0).getType().cast<RankedTensorType>();
+  auto rhsTy = getOperand(1).getType().cast<RankedTensorType>();
+  SmallVector<int64_t, 2> dims({lhsTy.getShape()[0], rhsTy.getShape()[0]});
+  getResult().setType(RankedTensorType::get(dims, lhsTy.getElementType()));
+}
+\end{lstlisting}
+
+\subsection{\texttt{LowerToAffineLoops.cpp}}
+
+\begin{lstlisting}[language=C++]
+// TODO: Update upper bounds according to shape
+auto lhsType = op->getOperand(0).getType().cast<TensorType>();
+auto lhsShape = lhsType.getShape();
+auto resultShape = tensorType.getShape();
+upperBounds[0] = resultShape[0];
+upperBounds[1] = resultShape[1];
+upperBounds[2] = lhsShape[1];
+
+SmallVector<int64_t, 2> initLowerBounds(2, /*Value=*/0);
+SmallVector<int64_t, 2> initUpperBounds({upperBounds[0], upperBounds[1]});
+SmallVector<int64_t, 2> initSteps(2, /*Value=*/1);
+buildAffineLoopNest(
+    rewriter, loc, initLowerBounds, initUpperBounds, initSteps,
+    [&](OpBuilder &nestedBuilder, Location loc, ValueRange ivs) {
+      auto zero = nestedBuilder.create<arith::ConstantOp>(
+          loc, nestedBuilder.getF64FloatAttr(0.0));
+      nestedBuilder.create<AffineStoreOp>(loc, zero, alloc, ivs);
+    });
+
+buildAffineLoopNest(
+    rewriter, loc, lowerBounds, upperBounds, steps,
+    [&](OpBuilder &nestedBuilder, Location loc, ValueRange ivs) {
+      typename pony::GemmOp::Adaptor gemmAdaptor(operands);
+      // TODO: Finish the build of affine loop
+      SmallVector<Value, 2> lhsIndices({ivs[0], ivs[2]});
+      SmallVector<Value, 2> rhsIndices({ivs[1], ivs[2]});
+      SmallVector<Value, 2> resultIndices({ivs[0], ivs[1]});
+
+      auto loadedLhs = nestedBuilder.create<AffineLoadOp>(
+          loc, gemmAdaptor.getLhs(), lhsIndices);
+      auto loadedRhs = nestedBuilder.create<AffineLoadOp>(
+          loc, gemmAdaptor.getRhs(), rhsIndices);
+      auto product = nestedBuilder.create<arith::MulFOp>(
+          loc, loadedLhs, loadedRhs);
+      auto current = nestedBuilder.create<AffineLoadOp>(
+          loc, alloc, resultIndices);
+      auto sum = nestedBuilder.create<arith::AddFOp>(
+          loc, current, product);
+      nestedBuilder.create<AffineStoreOp>(
+          loc, sum, alloc, resultIndices);
+
+    });
+\end{lstlisting}
+
+\end{document}

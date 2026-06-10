@@ -148,12 +148,45 @@ struct GemmOpLowering : public ConversionPattern {
     SmallVector<int64_t, 3> upperBounds(3);
 
     // TODO: Update upper bounds according to shape
+    auto lhsType = op->getOperand(0).getType().cast<TensorType>();
+    auto lhsShape = lhsType.getShape();
+    auto resultShape = tensorType.getShape();
+    upperBounds[0] = resultShape[0];
+    upperBounds[1] = resultShape[1];
+    upperBounds[2] = lhsShape[1];
+
+    SmallVector<int64_t, 2> initLowerBounds(2, /*Value=*/0);
+    SmallVector<int64_t, 2> initUpperBounds({upperBounds[0], upperBounds[1]});
+    SmallVector<int64_t, 2> initSteps(2, /*Value=*/1);
+    buildAffineLoopNest(
+        rewriter, loc, initLowerBounds, initUpperBounds, initSteps,
+        [&](OpBuilder &nestedBuilder, Location loc, ValueRange ivs) {
+          auto zero = nestedBuilder.create<arith::ConstantOp>(
+              loc, nestedBuilder.getF64FloatAttr(0.0));
+          nestedBuilder.create<AffineStoreOp>(loc, zero, alloc, ivs);
+        });
 
     buildAffineLoopNest(
         rewriter, loc, lowerBounds, upperBounds, steps,
         [&](OpBuilder &nestedBuilder, Location loc, ValueRange ivs) {
           typename pony::GemmOp::Adaptor gemmAdaptor(operands);
           // TODO: Finish the build of affine loop
+          SmallVector<Value, 2> lhsIndices({ivs[0], ivs[2]});
+          SmallVector<Value, 2> rhsIndices({ivs[1], ivs[2]});
+          SmallVector<Value, 2> resultIndices({ivs[0], ivs[1]});
+
+          auto loadedLhs = nestedBuilder.create<AffineLoadOp>(
+              loc, gemmAdaptor.getLhs(), lhsIndices);
+          auto loadedRhs = nestedBuilder.create<AffineLoadOp>(
+              loc, gemmAdaptor.getRhs(), rhsIndices);
+          auto product = nestedBuilder.create<arith::MulFOp>(
+              loc, loadedLhs, loadedRhs);
+          auto current = nestedBuilder.create<AffineLoadOp>(
+              loc, alloc, resultIndices);
+          auto sum = nestedBuilder.create<arith::AddFOp>(
+              loc, current, product);
+          nestedBuilder.create<AffineStoreOp>(
+              loc, sum, alloc, resultIndices);
 
         });
 

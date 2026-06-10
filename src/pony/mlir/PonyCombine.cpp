@@ -42,6 +42,7 @@ struct SimplifyRedundantTranspose : public mlir::OpRewritePattern<TransposeOp> {
      *  Write your code here.
      *
      */
+    mlir::Value input = op.getOperand();
 
 
     // Step 2: Check whether the input is defined by another transpose. If not defined, return failure().
@@ -55,6 +56,8 @@ struct SimplifyRedundantTranspose : public mlir::OpRewritePattern<TransposeOp> {
      *  if () return failure();
      *
      */
+    auto inputTranspose = input.getDefiningOp<TransposeOp>();
+    if (!inputTranspose) return failure();
 
     // step 3: Otherwise, we have a redundant transpose. Use the rewriter to remove redundancy.
     // Hint: For mlir::PatternRewriter, there is a function you may use to remove redundancy: 
@@ -66,6 +69,7 @@ struct SimplifyRedundantTranspose : public mlir::OpRewritePattern<TransposeOp> {
      *  Write your code here.
      *
      */
+    rewriter.replaceOp(op, inputTranspose.getOperand());
     return success();
   }
 };
